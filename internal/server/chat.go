@@ -44,6 +44,7 @@ type chatRequest struct {
 	// Resolved once in handleChat; unexported so clients cannot inject them.
 	catalog         []toolSpec
 	catalogReady    bool
+	suggestion      bool
 	cachedDirective string
 	toolSpecs       []toolSpec
 	toolPolicy      toolPolicy
@@ -618,6 +619,13 @@ func normalizeSessionHint(v string) string {
 // Every key is scoped by API-key name, so two keys can never share a jam even
 // when both send the same session header.
 func (s *Server) resolveSession(r *http.Request, req *chatRequest) *sessionResolution {
+	if req.suggestion {
+		// Without an explicit continuation, a suggestion is a side branch.
+		return s.finishSessionResolution(r, req, sessionSelection{
+			Key:    "k:" + sessionKeyScope(r) + "|suggestion:" + upstream.NewJamID(),
+			Source: "suggestion",
+		})
+	}
 	scope := sessionKeyScope(r)
 	for _, h := range explicitSessionHeaders {
 		if v := headerValueCI(r, h.name); v != "" {
@@ -880,7 +888,7 @@ func (s *Server) latestEventID(ctx context.Context, jwt, org, jamID string) stri
 // sendTurnMessage posts a user turn into an existing jam. SendVia selects the
 // transport: app (desktop API), public (org API key), or auto (public when a
 // key exists with safe fallback on definite HTTP rejections).
-func (s *Server) sendTurnMessage(ctx context.Context, acc *store.Account, jwt, org, jamID, msg, model string, files []uploadedTurnFile) error {
+func (s *Server) sendTurnMessage(ctx context.Context, acc *store.Account, jwt, org, jamID, msg, model string, files []uploadedTurnFile) (string, error) {
 	mode := strings.ToLower(strings.TrimSpace(s.cfg.Upstream.SendVia))
 	if mode == "" {
 		mode = "app"
@@ -897,16 +905,16 @@ func (s *Server) sendTurnMessage(ctx context.Context, acc *store.Account, jwt, o
 		}
 		err := s.publicClient(acc.APIKey).SendMessage(ctx, jamID, req)
 		if err == nil {
-			return nil
+			return "", nil
 		}
 		if mode == "public" {
-			return err
+			return "", err
 		}
 		// Only fall back when Capy definitely rejected the request before
 		// accepting it; a timeout could mean the message was already queued.
 		var se *publicapi.StatusError
 		if !errors.As(err, &se) || !publicSendFallbackStatus(se.Status) {
-			return err
+			return "", err
 		}
 		log.Printf("chat: public SendMessage rejected HTTP %d; falling back to app send", se.Status)
 	}
@@ -1022,6 +1030,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		}
 	}
 	early := newEarlyStream(emit, emitReasoning)
+	early.terminalOnly = strings.HasPrefix(model, "deepseek/")
 	emit = early.emitAuthoritative
 	res := sessionFrom(ctx)
 	instrSig, systemSig := "", ""
@@ -1056,6 +1065,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 
 	var jamID string
 	var cursor string
+	var sentID string
 	var setupDur time.Duration
 	sticky := false
 	instrChanged := false
@@ -1093,6 +1103,12 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		(sess.model == "" || sess.model == model) &&
 		rotateReason == "" &&
 		(!sysChanged || sysAction == "append" || sysAction == "ignore")
+	// Check under the per-session request lock, after any queued request has
+	// completed. Clients may share a session header across different branches.
+	if canStick && overridePrompt == "" && res != nil && !sess.continues(res.Footprint) {
+		canStick = false
+		log.Printf("chat: jam rebuild reason=history_branch")
+	}
 	if sess != nil && sess.jamID != "" && sysChanged && sysAction == "rebuild" && sess.uid == acc.UID {
 		log.Printf("chat: jam rebuild reason=system_changed session=%s", key)
 	}
@@ -1143,7 +1159,8 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		// so waiting here only added ~300ms to every warm request without preventing
 		// any real loss.
 		announceJam(jamID)
-		if err := s.sendTurnMessage(ctx, acc, jwt, org, jamID, msg, model, files); err != nil {
+		sentID, err = s.sendTurnMessage(ctx, acc, jwt, org, jamID, msg, model, files)
+		if err != nil {
 			return err
 		}
 		setupDur = time.Since(start)
@@ -1184,7 +1201,8 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				cursor = s.latestEventID(ctx, jwt, org, jamID)
 			}
 			announceJam(jamID)
-			if err := s.sendTurnMessage(ctx, acc, jwt, org, jamID, fullPrompt, model, files); err != nil {
+			sentID, err = s.sendTurnMessage(ctx, acc, jwt, org, jamID, fullPrompt, model, files)
+			if err != nil {
 				return err
 			}
 			setupDur = time.Since(start)
@@ -1230,6 +1248,12 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		s.sess.rebind(key, sess)
 		s.sess.updateCursor(key, cursor)
 		s.markExchange(ctx, jamID, len(fullPrompt), sticky, instrChanged, sysChanged)
+	}
+	boundary := pollBoundary{waiting: sticky || cursor != ""}
+	if sentID > cursor {
+		cursor = sentID
+		boundary.waiting = false
+		s.sess.updateCursor(key, cursor)
 	}
 	collectBefore = cursor
 	collectFresh = !sticky
@@ -1278,6 +1302,9 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	var seenProgress uint64
 	defer guard.Close()
 
+	// Replay from the turn boundary if public SSE consumed the user
+	// transcript but failed before producing any output.
+	cursor = collectBefore
 	seen := map[string]bool{}
 	sawAssistant := false
 	iter := 0
@@ -1339,16 +1366,19 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				s.sess.updateCursor(key, cursor)
 			}
 			newCount++
+			if !boundary.accept(ev) {
+				continue
+			}
 
 			switch ev.Kind {
 			case "assistant":
-				newAssistant = true
 				var p upstream.AssistantPayload
 				_ = json.Unmarshal(ev.Payload, &p)
-				lastAssistant = ev.Payload
 				if p.Actor.Type != "agent" {
 					continue
 				}
+				newAssistant = true
+				lastAssistant = ev.Payload
 				sawAssistant = true
 				req.usage.add(p.Usage)
 
@@ -1419,6 +1449,9 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		}
 		lastStatus = status
 
+		if st == nil || status != upstream.JamIdle || st.RunStatus == "running" {
+			boundary.wasIdle = false
+		}
 		if st != nil {
 			switch status {
 			case upstream.JamFailed:
@@ -1427,7 +1460,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				// Idle before we ever saw an agent turn means the run has not
 				// started yet (the jam is created idle). Only treat idle as
 				// completion once the agent has produced something.
-				if sawAssistant && st.RunStatus != "running" {
+				// GetJam may see idle just after ListEvents returned an
+				// intermediate tool call. Drain the event list once more
+				// before finishing, or the final will leak into the next turn.
+				if sawAssistant && st.RunStatus != "running" && boundary.idleDrained(newCount, moved) {
 					log.Printf("chat: jam=%s finished (idle after %d polls)", jamID, iter)
 					return finish()
 				}
@@ -1458,6 +1494,37 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		case <-time.After(poll):
 		}
 	}
+}
+
+type pollBoundary struct {
+	waiting bool
+	wasIdle bool
+}
+
+func (b *pollBoundary) accept(ev upstream.Event) bool {
+	if !b.waiting {
+		return true
+	}
+	switch ev.Kind {
+	case "message", "user":
+		var p struct {
+			Actor struct {
+				Type string `json:"type"`
+			} `json:"actor"`
+		}
+		if json.Unmarshal(ev.Payload, &p) == nil && (p.Actor.Type == "user" || p.Actor.Type == "") {
+			b.waiting = false
+		}
+	case "error", "control":
+		return true
+	}
+	return !b.waiting
+}
+
+func (b *pollBoundary) idleDrained(newCount int, moved bool) bool {
+	ready := b.wasIdle && newCount == 0 && !moved
+	b.wasIdle = true
+	return ready
 }
 
 // errStopStream ends the SSE read loop early; it is not a failure.
