@@ -35,6 +35,57 @@ func weatherSpecs(t *testing.T) []toolSpec {
 	return specs
 }
 
+func TestToolCallParsesPreambleAndAlternativeShapes(t *testing.T) {
+	specs := weatherSpecs(t)
+	cases := []struct {
+		name string
+		text string
+		city string
+	}{
+		{
+			name: "preamble around canonical envelope",
+			text: "Here is the tool call:\n```json\n" +
+				`{"capy_tool_call":{"name":"get_weather","arguments":{"city":"北京"}}}` + "\n```\nThanks.",
+			city: "北京",
+		},
+		{
+			name: "openai-style tool_calls shape",
+			text: `{"tool_calls":[{"type":"function","function":{"name":"get_weather","arguments":{"city":"上海"}}}]}`,
+			city: "上海",
+		},
+		{
+			name: "openai-style function_call shape",
+			text: `{"function_call":{"name":"get_weather","arguments":"{\"city\":\"深圳\"}"}}`,
+			city: "深圳",
+		},
+	}
+	for _, c := range cases {
+		calls, matched, err := parseToolCalls(c.text, specs)
+		if !matched || err != nil {
+			t.Errorf("%s: matched=%v err=%v", c.name, matched, err)
+			continue
+		}
+		if len(calls) != 1 || calls[0].Function.Name != "get_weather" {
+			t.Errorf("%s: calls = %+v", c.name, calls)
+			continue
+		}
+		var args map[string]string
+		_ = json.Unmarshal([]byte(calls[0].Function.Arguments), &args)
+		if args["city"] != c.city {
+			t.Errorf("%s: args = %s, want city %q", c.name, calls[0].Function.Arguments, c.city)
+		}
+	}
+}
+
+func TestToolCorrectionPromptIncludesSchemaHint(t *testing.T) {
+	prompt := toolCorrectionPromptPolicy(weatherSpecs(t), "missing required argument \"city\"", defaultToolPolicy())
+	for _, want := range []string{"Parameter schemas:", `"city"`, "missing required argument"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("correction prompt missing %q: %s", want, prompt)
+		}
+	}
+}
+
 func TestToolBridgeDirectiveListsSchema(t *testing.T) {
 	dir := toolBridgeDirective(weatherSpecs(t))
 	for _, want := range []string{"get_weather", "Get weather for a city", "capy_tool_call", `"city"`, "parameters"} {

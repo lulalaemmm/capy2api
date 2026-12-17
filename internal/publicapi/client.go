@@ -1,6 +1,7 @@
 package publicapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -193,6 +194,84 @@ type MessageFile struct {
 type ModelSelection struct {
 	ModelID       string `json:"modelId"`
 	ReasoningMode string `json:"reasoningMode,omitempty"`
+}
+
+// UploadFileSpec declares one file before uploading its bytes.
+type UploadFileSpec struct {
+	Name      string `json:"name"`
+	MediaType string `json:"mediaType"`
+	SizeBytes int64  `json:"sizeBytes"`
+}
+
+// FileUploadTarget is one presigned upload target returned by POST /files.
+type FileUploadTarget struct {
+	FileID    string `json:"fileId"`
+	URL       string `json:"url"`
+	ExpiresAt string `json:"expiresAt"`
+}
+
+// CreateUploadTargets declares files and returns presigned PUT targets in the
+// same order.
+func (c *Client) CreateUploadTargets(ctx context.Context, specs []UploadFileSpec) ([]FileUploadTarget, error) {
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("at least one file is required")
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/files", map[string]any{"files": specs})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, statusError("create upload targets", resp)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Targets []FileUploadTarget `json:"targets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("parse upload targets: %w", err)
+	}
+	if len(out.Targets) != len(specs) {
+		return nil, fmt.Errorf("upload targets: got %d, want %d", len(out.Targets), len(specs))
+	}
+	return out.Targets, nil
+}
+
+// UploadFile declares one file, PUTs its bytes to the presigned target with
+// exactly the declared Content-Type/Content-Length and no Authorization
+// header, and returns the MessageFile reference to attach to a message.
+func (c *Client) UploadFile(ctx context.Context, name, mediaType string, data []byte) (MessageFile, error) {
+	name = strings.TrimSpace(name)
+	mediaType = strings.TrimSpace(mediaType)
+	if name == "" || mediaType == "" || len(data) == 0 {
+		return MessageFile{}, fmt.Errorf("upload file: name, media type and non-empty data are required")
+	}
+	targets, err := c.CreateUploadTargets(ctx, []UploadFileSpec{{
+		Name: name, MediaType: mediaType, SizeBytes: int64(len(data)),
+	}})
+	if err != nil {
+		return MessageFile{}, err
+	}
+	t := targets[0]
+	if strings.TrimSpace(t.FileID) == "" || strings.TrimSpace(t.URL) == "" {
+		return MessageFile{}, fmt.Errorf("upload file: target missing fileId or url")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, t.URL, bytes.NewReader(data))
+	if err != nil {
+		return MessageFile{}, err
+	}
+	// The presigned URL is its own credential: do not send Authorization.
+	req.ContentLength = int64(len(data))
+	req.Header.Set("Content-Type", mediaType)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return MessageFile{}, fmt.Errorf("upload file bytes: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return MessageFile{}, statusError("upload file bytes", resp)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return MessageFile{FileID: t.FileID, Name: name}, nil
 }
 
 // SendMessage posts a message into an existing thread.

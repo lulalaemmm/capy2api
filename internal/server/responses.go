@@ -91,8 +91,8 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 				if role == "" {
 					role = "user"
 				}
-				text := responsesContentText(it.Content)
-				if text == "" {
+				text, images := responsesContentParts(it.Content)
+				if text == "" && (role != "user" || len(images) == 0) {
 					continue
 				}
 				if role == "developer" || role == "system" {
@@ -100,7 +100,7 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 				} else if role == "assistant" {
 					req.Messages = append(req.Messages, chatMessage{Role: "assistant", Content: jsonString(text)})
 				} else {
-					req.Messages = append(req.Messages, chatMessage{Role: "user", Content: jsonString(text)})
+					req.Messages = append(req.Messages, chatMessage{Role: "user", Content: jsonString(text), Images: images})
 				}
 			case "function_call", "custom_tool_call":
 				name := strings.TrimSpace(it.Name)
@@ -215,22 +215,43 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 }
 
 // responsesContentText flattens string or content-block array payloads used by
-// message items, function_call_output and similar fields.
+// function_call_output and similar fields. User message conversion uses
+// responsesContentParts so image blocks survive into the multimodal pipeline.
 func responsesContentText(raw json.RawMessage) string {
+	text, _ := responsesContentParts(raw)
+	if text == "" {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && string(trimmed) != "null" {
+			var s string
+			if json.Unmarshal(trimmed, &s) != nil {
+				return compactJSON(raw)
+			}
+		}
+	}
+	return text
+}
+
+func responsesContentParts(raw json.RawMessage) (string, []chatImage) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return ""
+		return "", nil
 	}
 	var s string
 	if json.Unmarshal(trimmed, &s) == nil {
-		return s
+		return s, nil
 	}
 	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type      string          `json:"type"`
+		Text      string          `json:"text"`
+		ImageURL  json.RawMessage `json:"image_url"`
+		URL       string          `json:"url"`
+		MediaType string          `json:"media_type"`
+		Filename  string          `json:"filename"`
+		FileID    string          `json:"file_id"`
 	}
 	if json.Unmarshal(trimmed, &blocks) == nil {
 		var parts []string
+		var images []chatImage
 		for _, b := range blocks {
 			switch b.Type {
 			case "input_text", "output_text", "text", "summary_text", "":
@@ -238,12 +259,45 @@ func responsesContentText(raw json.RawMessage) string {
 					parts = append(parts, b.Text)
 				}
 			case "input_image", "image":
-				parts = append(parts, "[image omitted]")
+				img := chatImage{MediaType: strings.TrimSpace(b.MediaType), Filename: strings.TrimSpace(b.Filename)}
+				if len(bytes.TrimSpace(b.ImageURL)) > 0 {
+					var us string
+					if json.Unmarshal(b.ImageURL, &us) == nil {
+						img.URL = strings.TrimSpace(us)
+					} else {
+						var obj struct {
+							URL       string `json:"url"`
+							MediaType string `json:"media_type"`
+							Filename  string `json:"filename"`
+						}
+						if json.Unmarshal(b.ImageURL, &obj) == nil {
+							img.URL = strings.TrimSpace(obj.URL)
+							if img.MediaType == "" {
+								img.MediaType = strings.TrimSpace(obj.MediaType)
+							}
+							if img.Filename == "" {
+								img.Filename = strings.TrimSpace(obj.Filename)
+							}
+						}
+					}
+				}
+				if img.URL == "" {
+					img.URL = strings.TrimSpace(b.URL)
+				}
+				if img.URL == "" && strings.TrimSpace(b.FileID) != "" {
+					// OpenAI-hosted file_id references need a files download
+					// endpoint this bridge does not support; surface a clear
+					// validation error instead of silently dropping the image.
+					img.URL = "file_id:" + strings.TrimSpace(b.FileID)
+				}
+				if img.URL != "" {
+					images = append(images, img)
+				}
 			}
 		}
-		return strings.Join(parts, "\n\n")
+		return strings.Join(parts, "\n\n"), images
 	}
-	return compactJSON(raw)
+	return compactJSON(raw), nil
 }
 
 func responsesToolChoice(raw json.RawMessage) (json.RawMessage, error) {

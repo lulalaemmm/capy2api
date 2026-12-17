@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"time"
 
 	"capy2api/internal/store"
+	"capy2api/internal/upstream"
 )
 
 const prewarmJamTTL = 15 * time.Minute
@@ -97,6 +99,7 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 	// the jam is idle (and at least the observed warm-up window has passed)
 	// before exposing it to real traffic.
 	ready := false
+	finalCursor := ""
 	deadline := started.Add(12 * time.Second)
 	for time.Now().Before(deadline) {
 		if time.Since(started) < 1500*time.Millisecond {
@@ -112,8 +115,16 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 				return
 			}
 			if st.Status == "idle" || st.RunStatus == "idle" {
-				ready = true
-				break
+				// Idle alone is not enough: the jam can report idle before
+				// Capy starts the automatic assistant turn. Only expose it
+				// after that final assistant message exists, otherwise the
+				// first real request consumes the greeting as its answer.
+				cursor, done := s.prewarmReadyCursor(ctx, jwt, org, jam.ID)
+				if done {
+					ready = true
+					finalCursor = cursor
+					break
+				}
 			}
 		}
 		if !sleepCtx(ctx, 400*time.Millisecond) {
@@ -124,7 +135,7 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 		log.Printf("prewarm: jam %s not idle in time; discarding", jam.ID)
 		return
 	}
-	cursor := s.latestEventID(ctx, jwt, org, jam.ID)
+	cursor := finalCursor
 	entry := prewarmJam{ID: jam.ID, Cursor: cursor, CreatedAt: time.Now()}
 	s.pwMu.Lock()
 	if s.cfg.Upstream.PrewarmJams <= 0 {
@@ -154,6 +165,31 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// prewarmReadyCursor reports whether the blank jam's automatic assistant turn
+// has reached a final message, and returns the latest event id to seed the
+// real request's cursor after that turn.
+func (s *Server) prewarmReadyCursor(ctx context.Context, jwt, org, jamID string) (string, bool) {
+	events, err := s.client.ListEvents(ctx, jwt, org, jamID, 20)
+	if err != nil || len(events) == 0 {
+		return "", false
+	}
+	latest := ""
+	final := false
+	for _, ev := range events {
+		if ev.ID > latest {
+			latest = ev.ID
+		}
+		if ev.Kind != "assistant" {
+			continue
+		}
+		var p upstream.AssistantPayload
+		if json.Unmarshal(ev.Payload, &p) == nil && upstream.IsFinalMessage(ev.Payload) {
+			final = true
+		}
+	}
+	return latest, final
 }
 
 // prewarmReadyCount reports how many ready jams are cached across keys.

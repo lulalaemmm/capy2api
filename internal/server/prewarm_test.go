@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +11,7 @@ import (
 
 	"capy2api/internal/config"
 	"capy2api/internal/store"
+	"capy2api/internal/upstream"
 )
 
 func TestTakePrewarmExpiresOldEntries(t *testing.T) {
@@ -47,6 +50,43 @@ func TestTakePrewarmDisabled(t *testing.T) {
 	s.pwJams[prewarmKey(acc, "org", "m")] = []prewarmJam{{ID: "j", CreatedAt: time.Now()}}
 	if got := s.takePrewarm(acc, "org", "m"); got != nil {
 		t.Fatalf("take with prewarm disabled = %+v", got)
+	}
+}
+
+func TestPrewarmReadyCursorRequiresFinalAssistantTurn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/app/orgs/org/jams/jam/events" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{
+			{"id": "e1", "kind": "user", "payload": map[string]any{"text": ""}},
+		}})
+	}))
+	defer srv.Close()
+	cfg := config.Defaults()
+	cfg.API.Base = srv.URL
+	cfg.API.Prefix = "/app"
+	s := &Server{cfg: cfg, client: upstream.NewClient(cfg)}
+	if cursor, done := s.prewarmReadyCursor(context.Background(), "jwt", "org", "jam"); done || cursor != "e1" {
+		t.Fatalf("user-only cursor=%q done=%v, want e1/false", cursor, done)
+	}
+
+	finalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{
+			{"id": "e1", "kind": "user"},
+			{"id": "e2", "kind": "assistant", "payload": map[string]any{
+				"actor": map[string]any{"type": "agent"},
+				"blocks": []map[string]any{{"type": "tool_use", "toolName": "message_user",
+					"args": map[string]any{"state": "final", "text": "ready"}}},
+			}},
+		}})
+	}))
+	defer finalSrv.Close()
+	cfg.API.Base = finalSrv.URL
+	s.client = upstream.NewClient(cfg)
+	if cursor, done := s.prewarmReadyCursor(context.Background(), "jwt", "org", "jam"); !done || cursor != "e2" {
+		t.Fatalf("final cursor=%q done=%v, want e2/true", cursor, done)
 	}
 }
 

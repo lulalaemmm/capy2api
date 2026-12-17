@@ -52,6 +52,9 @@ type chatRequest struct {
 	ConversationID string `json:"conversation_id,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
 	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
+	// Resolved once in prepareChat.
+	turnMedia  []resolvedMedia
+	mediaCache map[string][]uploadedTurnFile
 }
 
 // streamOptions are the subset of OpenAI stream_options we understand.
@@ -97,6 +100,10 @@ type chatMessage struct {
 	Name       string            `json:"name,omitempty"`
 	ToolCallID string            `json:"tool_call_id,omitempty"`
 	ToolCalls  []messageToolCall `json:"tool_calls,omitempty"`
+	// Images are attachment references parsed by protocol adapters. They are
+	// never JSON-decoded from OpenAI-style raw content, which is handled by
+	// parseOpenAIImageParts when the message is processed.
+	Images []chatImage `json:"-"`
 }
 
 // textContent flattens an OpenAI message content (string or parts array).
@@ -247,6 +254,19 @@ func transcriptBlock(m chatMessage) (kind, text string) {
 			fmt.Fprintf(&b, "Assistant called tool %s(%s)\n\n", tc.Function.Name, tc.Function.Arguments)
 		}
 		return "history", strings.TrimSpace(b.String())
+	}
+	if body == "" {
+		imgs := m.Images
+		if len(imgs) == 0 && m.Role == "user" {
+			imgs = parseOpenAIImageParts(m.Content)
+		}
+		if len(imgs) > 0 {
+			if len(imgs) == 1 {
+				body = "[attached image]"
+			} else {
+				body = fmt.Sprintf("[attached %d images]", len(imgs))
+			}
+		}
 	}
 	if body == "" {
 		return "", ""
@@ -415,6 +435,9 @@ func latestTurn(msgs []chatMessage) string {
 	last := strings.TrimSpace(lastUserText(msgs))
 	if toolResult := trailingToolResults(msgs); toolResult != "" {
 		last = toolResult
+	}
+	if last == "" {
+		last = imageOnlyPrompt(msgs)
 	}
 	return clampPrompt(last)
 }
@@ -681,10 +704,11 @@ func promptKey(msgs []chatMessage) string {
 			continue
 		}
 		t := textContent(m.Content)
-		if strings.TrimSpace(t) == "" {
+		img := imageDigestForMessage(m)
+		if strings.TrimSpace(t) == "" && img == "" {
 			continue
 		}
-		sum := sha256.Sum256([]byte(t))
+		sum := sha256.Sum256([]byte(t + "|" + img))
 		return "auto:" + fmt.Sprintf("%x", sum[:12])
 	}
 	return ""
@@ -742,9 +766,10 @@ func assistantMessageDigest(m chatMessage) string {
 }
 
 func requestDigest(msgs []chatMessage) string {
-	parts := make([]string, 0, len(msgs)*3)
+	parts := make([]string, 0, len(msgs)*4)
 	for _, m := range msgs {
 		parts = append(parts, m.Role, strings.TrimSpace(m.Name), strings.TrimSpace(m.ToolCallID), strings.TrimSpace(textContent(m.Content)))
+		parts = append(parts, imageDigestForMessage(m))
 		if len(m.ToolCalls) > 0 {
 			parts = append(parts, toolCallsDigest(m.ToolCalls))
 		} else {
@@ -836,7 +861,7 @@ func (s *Server) latestEventID(ctx context.Context, jwt, org, jamID string) stri
 // sendTurnMessage posts a user turn into an existing jam. SendVia selects the
 // transport: app (desktop API), public (org API key), or auto (public when a
 // key exists with safe fallback on definite HTTP rejections).
-func (s *Server) sendTurnMessage(ctx context.Context, acc *store.Account, jwt, org, jamID, msg, model string) error {
+func (s *Server) sendTurnMessage(ctx context.Context, acc *store.Account, jwt, org, jamID, msg, model string, files []uploadedTurnFile) error {
 	mode := strings.ToLower(strings.TrimSpace(s.cfg.Upstream.SendVia))
 	if mode == "" {
 		mode = "app"
@@ -845,6 +870,7 @@ func (s *Server) sendTurnMessage(ctx context.Context, acc *store.Account, jwt, o
 		reasoning := strings.TrimSpace(s.cfg.Upstream.ReasoningMode)
 		req := publicapi.SendMessageRequest{
 			Text:     msg,
+			Files:    publicFiles(files),
 			Delivery: "queue",
 		}
 		if model != "" {
@@ -865,7 +891,31 @@ func (s *Server) sendTurnMessage(ctx context.Context, acc *store.Account, jwt, o
 		}
 		log.Printf("chat: public SendMessage rejected HTTP %d; falling back to app send", se.Status)
 	}
-	return s.client.SendMessage(ctx, jwt, org, jamID, msg, model, upstream.DeliveryQueue)
+	return s.client.SendMessage(ctx, jwt, org, jamID, msg, model, upstream.DeliveryQueue, upstreamFiles(files)...)
+}
+
+func publicFiles(files []uploadedTurnFile) []publicapi.MessageFile {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]publicapi.MessageFile, 0, len(files))
+	for _, f := range files {
+		out = append(out, publicapi.MessageFile{FileID: f.FileID, Name: f.Name})
+	}
+	return out
+}
+
+func upstreamFiles(files []uploadedTurnFile) []upstream.MessageFile {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]upstream.MessageFile, 0, len(files))
+	for _, f := range files {
+		out = append(out, upstream.MessageFile{
+			FileID: f.FileID, Name: f.Name, MediaType: f.MediaType, SizeBytes: f.SizeBytes,
+		})
+	}
+	return out
 }
 
 func publicSendFallbackStatus(code int) bool {
@@ -909,6 +959,24 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	org := acc.DefaultOrg()
 	if org == "" {
 		return errors.New("account has no org")
+	}
+	var files []uploadedTurnFile
+	if len(req.turnMedia) > 0 && trailingToolResults(req.Messages) == "" {
+		cacheKey := acc.UID + "|" + acc.APIKey
+		if req.mediaCache != nil {
+			files = req.mediaCache[cacheKey]
+		}
+		if len(files) == 0 {
+			var uerr error
+			files, uerr = s.uploadTurnMedia(ctx, acc.APIKey, req.turnMedia)
+			if uerr != nil {
+				return uerr
+			}
+			if req.mediaCache == nil {
+				req.mediaCache = map[string][]uploadedTurnFile{}
+			}
+			req.mediaCache[cacheKey] = files
+		}
 	}
 
 	start := time.Now()
@@ -1040,7 +1108,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		// so waiting here only added ~300ms to every warm request without preventing
 		// any real loss.
 		announceJam(jamID)
-		if err := s.sendTurnMessage(ctx, acc, jwt, org, jamID, msg, model); err != nil {
+		if err := s.sendTurnMessage(ctx, acc, jwt, org, jamID, msg, model, files); err != nil {
 			return err
 		}
 		setupDur = time.Since(start)
@@ -1082,7 +1150,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				cursor = s.latestEventID(ctx, jwt, org, jamID)
 			}
 			announceJam(jamID)
-			if err := s.sendTurnMessage(ctx, acc, jwt, org, jamID, fullPrompt, model); err != nil {
+			if err := s.sendTurnMessage(ctx, acc, jwt, org, jamID, fullPrompt, model, files); err != nil {
 				return err
 			}
 			setupDur = time.Since(start)
@@ -1093,7 +1161,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			// create request is still in flight instead of after the first delta.
 			preJamID := upstream.NewJamID()
 			announceJam(preJamID)
-			jam, err := s.client.CreateJamWithID(ctx, jwt, org, acc.DeviceID, fullPrompt, model, threadTitle(req.Messages), preJamID)
+			jam, err := s.client.CreateJamWithID(ctx, jwt, org, acc.DeviceID, fullPrompt, model, threadTitle(req.Messages), preJamID, upstreamFiles(files)...)
 			if err != nil {
 				return err
 			}

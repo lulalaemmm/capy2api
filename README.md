@@ -16,10 +16,11 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 - `POST /v1/chat/completions` —— OpenAI Chat Completions，流式与非流式，UTF-8 无损
 - `POST /v1/messages` / `POST /v1/messages/count_tokens` —— Anthropic Messages 协议兼容（Claude Code / Anthropic SDK，支持 `x-api-key`、tool_use/tool_result、流式 thinking/text/tool_use 块）
 - `POST /v1/responses`（及 `/responses`）—— OpenAI Responses 协议兼容（input 条目数组、instructions、function tools/function_call_output、命名 SSE 事件）
+- **多模态图片输入** —— OpenAI Chat `image_url`、Responses `input_image`、Anthropic `image`（base64 data URI 或公网 http(s) URL），网关经 `/api/v1/files` presign 上传后把附件带入 Capy 消息（三种协议均已实测）
 - `GET /v1/models` / `GET /v1/models/{model}` —— 自动发现当前账号的免费模型，带 `modalities` / `supports_reasoning` 能力字段
 - `GET /healthz` / `GET /status` —— 探活与账号池状态
 - **`/panel/` 管理面板** —— 账号增删启停、健康探测、模型策略，同一个 API key 鉴权
-- **面板内直接登录加号** —— 支持邮箱 + 密码，也支持邮箱验证码（两种方式均已端到端实测），不需要桌面端、不需要 Windows
+- **面板内直接登录加号** —— 支持邮箱 + 密码，也支持邮箱验证码（两种方式均已端到端实测），不需要桌面端、不需要 Windows；登录后若账号没有 `device_id`，自动走设备绑定码流程创建设备并启动设备隧道（失败只返回 `warnings`，不阻断登录）
 - **原生 SSE** —— 走 Capy 官方公开 API（`/api/v1`）读流，轮次结束信号精确
 - **面板日志** —— 运行日志（按对话/隧道/系统分通道）+ 请求指标 + 可选的 JSONL 归档
 - **设备隧道** —— 服务器自己当在线 Capy 设备，不依赖桌面端
@@ -35,7 +36,12 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 >
 > 客户端传入 OpenAI `tools` 时，网关用提示词级 JSON envelope 桥接：模型只输出约定 JSON，
 > 网关做 schema 校验后转换成标准 `tool_calls`（流式/非流式均支持）；参数非法时带错误反馈单次重试，
-> 仍失败返回 `invalid_tool_call`，不会把畸形 JSON 当普通文本泄漏或执行不完整参数。详见 `docs/PROTOCOL.md` §11。
+> 仍失败返回 `invalid_tool_call`，不会把畸形 JSON 当普通文本泄漏或执行不完整参数。解析同时支持前后夹杂说明文字/代码围栏的平衡 JSON 对象恢复、标准 OpenAI `tool_calls` / `function_call` 形状，纠正提示会附带截断的参数 schema。详见 `docs/PROTOCOL.md` §11。
+>
+> 多模态图片输入（2026-12-17 续）：三种协议均从当前最新 user turn 提取图片（`image_url` / `input_image` / Anthropic `image` 块），
+> 支持 `data:` URI 与公网 http(s) URL（远程拉取 20s 超时、单图 20MB、每轮最多 8 张/总 40MB，并拒绝内网/回环目标）；
+> 网关先 `POST /api/v1/files` 申请 presign 再直传字节，随后把完整文件描述符随消息发给 Capy。
+> 暂不支持音频/视频/PDF 与 `file_id` 引用。详见 `docs/PROTOCOL.md` §11.7。
 >
 > 流式保活与兜底：流式响应在等待上游超过 `server.heartbeat_interval`（默认 10s，0 关闭）时发送
 > `: keepalive` SSE 注释（不携带数据、不会被当成 token）；公开 SSE 的纯 `heartbeat` 事件也不会刷新
@@ -67,7 +73,7 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 > 速度与缓存（2026-12-17 续）：每个账号懒创建并复用一个常驻 realtime WebSocket Hub
 > （`realtime.persistent` 默认开启，多 jam 订阅复用同一连接）；sticky 会话快照落盘到
 > `<data_dir>/sessions.json`（`pool.session_persist` 默认开启），重启后按 lineage 恢复暖对话；
-> `upstream.prewarm_jams`（默认 0，生产环境可按需设为 1）在后台为账号/模型保留已完成初始化回合的空白 jam，
+> `upstream.prewarm_jams`（默认 0）在后台为账号/模型保留已完成初始化回合的空白 jam，
 > fresh 请求优先消费；`/status.cache` 与 `/metrics` 暴露命中率、input/cache_read、上下文用量与空闲分桶，
 > 面板请求表新增缓存/上下文列。`server.cache_metrics`、`server.compact_warn_tokens`、
 > `server.compact_rotate_tokens`、`upstream.system_change_action`（默认 `rebuild`）、
@@ -82,7 +88,9 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 **① 面板里直接登录**（最省事，无需桌面端）
 
 打开 `http://<host>:8791/panel/`，输入 API key，在「账号登录」填邮箱 + 密码。
-gateway 直接向 Clerk 换到 session，并从组织的设备列表自动补上 `device_id`。
+gateway 直接向 Clerk 换到 session，并从组织的设备列表自动补上 `device_id`；
+如果组织下没有可用设备，登录流程会自动走绑定码流程创建设备并启动设备隧道（要求 `device_tunnel.enabled=true`），
+响应里带 `device_enrolled` / `tunnel_started` / `warnings`；也可稍后在面板手动点「绑定设备」。
 仅能登录已存在的账号——Clerk 注册要求 captcha。
 
 **② 从本机 Capy 导入**（gateway 跑在有 Capy 的 Windows 上时）
@@ -243,10 +251,11 @@ docs/          协议与部署文档
 - **工具调用是提示词级桥接，不是 Capy 内部工具透传**：客户端 `tools` 被映射为文本 JSON envelope，
   网关校验后返回标准 `tool_calls`；Capy agent 自身内置工具（bash/read/write 等）不暴露给客户端，
   且模型偶尔不遵守 envelope 时只能单次纠正重试后报 `invalid_tool_call`。
-- **多模态未验证**：`/api/v1/files` 的 presign 上传流程已知（文档清楚），但没实测。
+- **多模态仅支持图片**：OpenAI Chat `image_url`、Responses `input_image`、Anthropic `image` 的 base64 data URI 或公网
+  http(s) URL 已实测；暂不支持音频/视频/PDF、OpenAI `file_id` 引用，远程 URL 仅允许公网地址（禁 loopback/private/link-local）。
 - **run 在设备上执行**：thread 绑定 `deviceId`，agent 会在该设备上跑。登录时会优先从组织已有设备中挑一台；
-  如果该组织下还没有设备，可在面板点「绑定设备」由网关代走绑定码流程创建设备并启动设备隧道
-  （要求 `device_tunnel.enabled=true` 且隧道在线，不需要先在组织里有一台桌面端设备）。
+  如果该组织下还没有设备，登录流程会自动走绑定码流程创建设备并启动设备隧道（要求 `device_tunnel.enabled=true`），
+  也可在面板点「绑定设备」手动触发；不需要先在组织里有一台桌面端设备。
 - **不能注册**：Clerk 的 sign-up 要 captcha。
 - **建线程走 `/app`（网关已处理）**：公开的 `POST /api/v1/threads` 要求 project，而免费账号
   的组织里通常没有 project；网关内部改为调用无 project 的 `/app/orgs/{org}/jams` 建线程，已实测可用。

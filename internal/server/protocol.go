@@ -48,6 +48,9 @@ func (s *Server) classifyChatError(err error, requestCtx context.Context) *apiEr
 	if errors.Is(err, errInvalidToolCall) {
 		return &apiError{Status: http.StatusUnprocessableEntity, Code: "invalid_tool_call", Message: err.Error()}
 	}
+	if errors.Is(err, errInvalidMedia) {
+		return &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: err.Error()}
+	}
 	if pool.IsClientError(err) && !errors.Is(err, context.Canceled) {
 		return &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: err.Error()}
 	}
@@ -66,6 +69,8 @@ func streamErrorInfo(err error) (code, msg string) {
 		code = "queue_timeout"
 	case errors.Is(err, errInvalidToolCall):
 		code = "invalid_tool_call"
+	case errors.Is(err, errInvalidMedia):
+		code = "invalid_request"
 	case errors.Is(err, context.Canceled):
 		code = "canceled"
 	case pool.IsClientError(err):
@@ -81,7 +86,15 @@ func streamErrorInfo(err error) (code, msg string) {
 // model restriction, model catalogue check, and sticky-session selection.
 func (s *Server) prepareChat(r *http.Request, req *chatRequest) (model, key string, res *sessionResolution, aerr *apiError) {
 	tr := traceFrom(r.Context())
-	if strings.TrimSpace(lastUserText(req.Messages)) == "" && trailingToolResults(req.Messages) == "" {
+	media, merr := s.prepareTurnMedia(r.Context(), req)
+	if merr != nil {
+		if tr != nil {
+			tr.setError("invalid_request")
+		}
+		return "", "", nil, &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: merr.Error()}
+	}
+	req.turnMedia = media
+	if strings.TrimSpace(lastUserText(req.Messages)) == "" && len(media) == 0 && trailingToolResults(req.Messages) == "" {
 		if tr != nil {
 			tr.setError("invalid_request")
 		}

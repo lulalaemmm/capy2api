@@ -116,6 +116,11 @@ GET /app/orgs/{org}/devices
 优先选 `connected=true`、未撤销、最近连接的那台。桌面端导入所得
 的 device id（`device-ids.json`）与这里是同一个值。
 
+2026-12-17 起网关在登录成功后若账号仍无 `device_id`，会自动执行
+`POST /app/devices/code` → approve → poll 完成绑定并保存 `device_token`；若启用 `device_tunnel` 则立即
+`Tunnels.Ensure` 启动隧道。绑定失败不阻断登录，只在响应 `warnings` 里返回原因（`device_enrolled=false`）；
+面板手动「绑定设备」复用同一套 helper。
+
 ---
 
 ## 2. 业务 API
@@ -448,13 +453,15 @@ done after 5 polls (message_user states=[final])
 
 ---
 
-## 8. 尚未验证
+## 8. 验证边界与已知限制
 
-- **工具调用（2026-12-17 已实现桥接）**：OpenAI 的 `tools` / `tool_calls` 与 Capy 的
+- **工具调用（2026-12-17 已实测）**：OpenAI 的 `tools` / `tool_calls` 与 Capy 的
   agent 工具不是一一对应；网关改用提示词级 JSON envelope（`capy_tool_call` / `capy_tool_calls`）
-  让模型输出调用意图，解析、校验后转换为标准 OpenAI `tool_calls`。详见 §11.2。
-- **多模态输入**：`POST /api/v1/files` 会返回 presign `targets`，逐个 `PUT` 上传后
-  把 `fileId` 放进消息的 `files`。流程在文档里很清楚（§9），但没实测过。
+  让模型输出调用意图，解析、校验后转换为标准 `tool_calls`。详见 §11.2。属于提示词级桥接，
+  不暴露 Capy 内部 bash/read/write 工具；模型偶发不守 envelope 时最多单次纠正重试后报 `invalid_tool_call`。
+- **多模态输入（2026-12-17 三协议已实测）**：`POST /api/v1/files` 申请 presign，直传后把
+  `{fileId,name,mediaType,sizeBytes}` 随消息发送。当前仅支持图片（data URI 或公网 http(s) URL），
+  暂不支持音频/视频/PDF 与 `file_id` 引用。详见 §11.7。
 - **增量粒度**：公开 API SSE 的最终答案仍是按消息回报（§9.3）；2026-12-17 起流式网关优先叠加
   Capy 桌面端 realtime WebSocket，提前透出 `reasoning_content` 与 `message_user` 最终文本增量（§11.1），
   但这不是公开 API 的能力，也不包含上游未提供的 token 级元数据。
@@ -731,6 +738,10 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
    仍失败返回 `invalid_tool_call`（HTTP 422 / 流内错误），不把畸形 JSON 当文本泄漏或执行不完整参数。
 6. 后续 `role:"tool"` 结果消息会渲染为 `Tool result (<name>): ...` 注入下一轮；暖会话下
    `latestTurn` 优先取最后一条 user 之后的 trailing tool results，避免重复问旧问题。
+7. 稳健性增强（2026-12-17）：`tool_calls` / `function_call` 形状与 `capy_tool_call*` 一样被识别和缓冲；
+   输出前后夹杂解释文字或代码围栏时，`extractToolEnvelopeObject` 扫描平衡 JSON 对象恢复调用；
+   标准 OpenAI `tool_calls`（嵌套 `function`）与 `function_call` 形状直接兼容；纠正提示会附带
+   截断到 600 字符的参数字段 schema，帮助模型一次改对（e2e 已用 `get_weather(city=北京)` 回归通过）。
 
 ### 11.3 暖对话、会话区分与首字口径
 
@@ -758,7 +769,7 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
   `capy2api_ttft_p50_ms`、`capy2api_ttft_p95_ms` 按首个模型增量（reasoning/content/tool_calls）统计；
   `ttfb_ms` 保留为 HTTP 首字节。
 - `upstream.reasoning_mode`（env `CAPY2API_REASONING_MODE`）可传 `none|instant|minimal|low|medium|high|xhigh|max|persistent`；
-  为空则用模型默认。实测 `low` 通常最快且工具调用正常。
+  为空则用模型默认。实测 `low` 比默认最快且工具调用正常。
 - 剩余首字延迟的主要来源是 Capy 云端 `turn-start` 固定约 1.5s + 模型 prefill/思考；
   网关自身在暖轮次只发增量文本、setup 约 0.5–0.9s，无法把最终答案首字压到本地 App 的 1s 级。
 
@@ -864,6 +875,24 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
 - **模型清单兼容**：`/v1/models` 每个条目补 `modalities: {"input":["text"]}` 与
   `supports_reasoning: true`（已有字段不覆盖）；新增 `GET /v1/models/{model...}`，支持含 `/` 的模型 id
   （如 `particle/particle-1`），隐藏或未知模型返回 404 `model_not_found`。
-- **验证**：真模型 e2e 覆盖 Anthropic
+- **实测**：真实模型 e2e 覆盖 Anthropic
   非流式/流式/工具调用/工具结果续轮、Responses 非流式/流式/工具调用/工具结果续轮、OpenAI Chat 流式与
-  工具回归、模型能力字段/单模型查询、count_tokens 与未鉴权错误信封）。
+  工具回归、模型能力字段/单模型查询、count_tokens 与未鉴权错误信封。
+
+### 11.7 多模态图片输入（2026-12-17 续，三协议已实测）
+
+- **输入格式**：OpenAI Chat `content[].image_url`、Responses `input_image`（`image_url`）、Anthropic `image`
+  块（base64 / url source）。`data:` URI 直接解码；公网 http(s) URL 由网关拉取（20s 超时，自定义 dialer
+  拒绝 loopback/private/link-local/multicast，禁用代理防绕过）。限制：每轮最多 8 张、单图 20MB、总 40MB；
+  畸形 base64/不支持 scheme/`file_id:` 返回 HTTP 400 `invalid_request`。纯图片无文本时用默认提示词。
+- **上传链路**：`POST /api/v1/files` body `{"files":[{name,mediaType,sizeBytes}]}` → 返回 presign
+  `targets`；网关对 `url` 直接 `PUT` 原始字节（精确 `Content-Type`/`Content-Length`，不带 Authorization）。
+  结果按账号缓存在本次请求内，重试/恢复不重复上传。
+- **App 端兼容坑**：桌面 `/app/.../jams` 与 `/message` 的 `files` 必须带
+  `{fileId,name,mediaType,sizeBytes}` 全字段，只给 `fileId/name` 会 400；上传成功后已补齐。
+- **会话语义**：图片摘要纳入 `promptKey` / `requestDigest`，避免同文不同图碰撞；纯图片轮次的
+  `transcriptBlock` 记为 `[attached image]` / `[attached N images]`。
+- **实测**：64×64 纯红 PNG data URI 经 OpenAI Chat（200，`Red`）、Anthropic（200，`Pink.`）、
+  Responses（200，`Red.`）均能带图回答；畸形 base64 立即 400。模型元数据 `/v1/models` 仍可能标
+  `modalities.input=["text"]`，实际图片能力在 Capy agent 层生效。
+- **未支持**：非图片文件（PDF/音频/视频）、Responses/Chat 的 `file_id` 引用、内网 URL。

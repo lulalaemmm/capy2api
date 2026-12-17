@@ -54,6 +54,30 @@ type anthropicBlock struct {
 	Content   json.RawMessage `json:"content"`
 	IsError   bool            `json:"is_error"`
 	Thinking  string          `json:"thinking"`
+	Source    struct {
+		Type      string `json:"type"`
+		MediaType string `json:"media_type"`
+		Data      string `json:"data"`
+		URL       string `json:"url"`
+	} `json:"source"`
+}
+
+func anthropicImage(b anthropicBlock) chatImage {
+	src := b.Source
+	mediaType := strings.TrimSpace(src.MediaType)
+	if strings.EqualFold(strings.TrimSpace(src.Type), "base64") || strings.TrimSpace(src.Data) != "" {
+		data := strings.TrimSpace(src.Data)
+		if data != "" {
+			if mediaType == "" {
+				mediaType = "application/octet-stream"
+			}
+			return chatImage{URL: "data:" + mediaType + ";base64," + data, MediaType: mediaType}
+		}
+	}
+	if u := strings.TrimSpace(src.URL); u != "" {
+		return chatImage{URL: u, MediaType: mediaType}
+	}
+	return chatImage{URL: "unsupported://anthropic-image/" + strings.TrimSpace(src.Type), MediaType: mediaType}
 }
 
 // anthropicToChat converts a Messages API request into the internal chat
@@ -138,6 +162,7 @@ func anthropicToChat(ar *anthropicRequest) (*chatRequest, error) {
 		// user (or other non-assistant) message: tool_result blocks become
 		// role=tool messages, text blocks stay in one user message after them.
 		var textParts []string
+		var images []chatImage
 		for _, b := range blocks {
 			switch b.Type {
 			case "tool_result":
@@ -155,11 +180,15 @@ func anthropicToChat(ar *anthropicRequest) (*chatRequest, error) {
 					textParts = append(textParts, b.Text)
 				}
 			case "image":
-				textParts = append(textParts, "[image omitted]")
+				images = append(images, anthropicImage(b))
 			}
 		}
-		if len(textParts) > 0 {
-			req.Messages = append(req.Messages, chatMessage{Role: role, Content: jsonString(strings.Join(textParts, "\n\n"))})
+		if len(textParts) > 0 || len(images) > 0 {
+			req.Messages = append(req.Messages, chatMessage{
+				Role:    role,
+				Content: jsonString(strings.Join(textParts, "\n\n")),
+				Images:  images,
+			})
 		}
 	}
 	// Tools: Anthropic flatten shape -> OpenAI nested function shape.

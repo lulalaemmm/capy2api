@@ -404,7 +404,7 @@ func toolCallPrefixState(s string) int {
 		return 2
 	}
 	key := rest[1:]
-	for _, cand := range []string{toolCallSentinel, toolCallsSentinel} {
+	for _, cand := range []string{toolCallSentinel, toolCallsSentinel, "tool_calls", "function_call"} {
 		if strings.HasPrefix(cand, key) {
 			return 1
 		}
@@ -554,6 +554,82 @@ func (g *toolGate) ToolCallCount() int { return g.toolCalls }
 type rawToolCall struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
+	Function  *struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function,omitempty"`
+}
+
+func (r rawToolCall) effective() (string, json.RawMessage) {
+	name := strings.TrimSpace(r.Name)
+	args := r.Arguments
+	if r.Function != nil {
+		if name == "" {
+			name = strings.TrimSpace(r.Function.Name)
+		}
+		if len(bytes.TrimSpace(args)) == 0 || string(bytes.TrimSpace(args)) == "null" {
+			args = r.Function.Arguments
+		}
+	}
+	return name, args
+}
+
+func hasToolEnvelopeKey(body string) bool {
+	for _, key := range []string{toolCallSentinel, toolCallsSentinel, "tool_calls", "function_call"} {
+		if strings.Contains(body, `"`+key+`"`) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractToolEnvelopeObject scans for a balanced JSON object containing a
+// recognized envelope key. Models occasionally add a short preamble or trailing
+// note around an otherwise valid envelope; recovering the object lets the call
+// succeed instead of forcing a corrective retry.
+func extractToolEnvelopeObject(text string) (string, bool) {
+	for pos := 0; pos < len(text); pos++ {
+		if text[pos] != '{' {
+			continue
+		}
+		if obj, end, ok := balancedObjectAt(text, pos); ok {
+			if hasToolEnvelopeKey(obj) {
+				return obj, true
+			}
+			pos = end
+		}
+	}
+	return "", false
+}
+
+func balancedObjectAt(text string, start int) (string, int, bool) {
+	depth := 0
+	inString, escaped := false, false
+	for i := start; i < len(text); i++ {
+		c := text[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return text[start : i+1], i, true
+			}
+		}
+	}
+	return "", 0, false
 }
 
 func parseToolCallsPolicy(text string, specs []toolSpec, p toolPolicy) ([]openAIToolCall, bool, error) {
@@ -576,25 +652,39 @@ func parseToolCallsPolicy(text string, specs []toolSpec, p toolPolicy) ([]openAI
 
 func parseToolCalls(text string, specs []toolSpec) ([]openAIToolCall, bool, error) {
 	body := stripCodeFence(text)
-	if !strings.Contains(body, `"`+toolCallSentinel+`"`) && !strings.Contains(body, `"`+toolCallsSentinel+`"`) {
+	if !hasToolEnvelopeKey(body) {
 		return nil, false, nil
+	}
+	if obj, ok := extractToolEnvelopeObject(body); ok {
+		body = obj
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(body), &obj); err != nil {
 		return nil, true, invalidTool("reply is not a valid JSON object: " + err.Error())
 	}
 	var raws []rawToolCall
-	if v, ok := obj[toolCallsSentinel]; ok {
-		if err := json.Unmarshal(v, &raws); err != nil {
+	switch {
+	case hasRawKey(obj, toolCallsSentinel):
+		if err := json.Unmarshal(obj[toolCallsSentinel], &raws); err != nil {
 			return nil, true, invalidTool("capy_tool_calls must be an array of {name, arguments}: " + err.Error())
 		}
-	} else if v, ok := obj[toolCallSentinel]; ok {
+	case hasRawKey(obj, toolCallSentinel):
 		var one rawToolCall
-		if err := json.Unmarshal(v, &one); err != nil {
+		if err := json.Unmarshal(obj[toolCallSentinel], &one); err != nil {
 			return nil, true, invalidTool("capy_tool_call must be an object with name and arguments: " + err.Error())
 		}
 		raws = []rawToolCall{one}
-	} else {
+	case hasRawKey(obj, "tool_calls"):
+		if err := json.Unmarshal(obj["tool_calls"], &raws); err != nil {
+			return nil, true, invalidTool("tool_calls must be an array of tool calls: " + err.Error())
+		}
+	case hasRawKey(obj, "function_call"):
+		var one rawToolCall
+		if err := json.Unmarshal(obj["function_call"], &one); err != nil {
+			return nil, true, invalidTool("function_call must be an object with name and arguments: " + err.Error())
+		}
+		raws = []rawToolCall{one}
+	default:
 		return nil, true, invalidTool("JSON object does not contain capy_tool_call")
 	}
 	if len(raws) == 0 {
@@ -606,7 +696,7 @@ func parseToolCalls(text string, specs []toolSpec) ([]openAIToolCall, bool, erro
 	}
 	calls := make([]openAIToolCall, 0, len(raws))
 	for i, rc := range raws {
-		name := strings.TrimSpace(rc.Name)
+		name, rawArgs := rc.effective()
 		if name == "" {
 			return nil, true, invalidTool(fmt.Sprintf("tool call #%d has no name", i+1))
 		}
@@ -614,7 +704,7 @@ func parseToolCalls(text string, specs []toolSpec) ([]openAIToolCall, bool, erro
 		if !ok {
 			return nil, true, invalidTool(fmt.Sprintf("unknown tool %q; allowed: %s", name, toolNames(specs)))
 		}
-		args, err := normalizeArguments(rc.Arguments)
+		args, err := normalizeArguments(rawArgs)
 		if err != nil {
 			return nil, true, invalidTool(fmt.Sprintf("tool %q: %v", name, err))
 		}
@@ -628,6 +718,11 @@ func parseToolCalls(text string, specs []toolSpec) ([]openAIToolCall, bool, erro
 		})
 	}
 	return calls, true, nil
+}
+
+func hasRawKey(obj map[string]json.RawMessage, key string) bool {
+	_, ok := obj[key]
+	return ok
 }
 
 func toolNames(specs []toolSpec) string {
@@ -785,6 +880,9 @@ func toolCorrectionPromptPolicy(specs []toolSpec, reason string, p toolPolicy) s
 		`{"capy_tool_call":{"name":"<tool_name>","arguments":{...}}}` +
 		" using one of these tools: " + toolNames(specs) + ". " +
 		"Do not wrap it in markdown, and make arguments a valid JSON object matching the schema. "
+	if hint := toolSchemaHint(specs); hint != "" {
+		msg += hint + " "
+	}
 	switch p.Mode {
 	case toolChoiceRequired:
 		msg += "You MUST call a tool on this turn; plain text is not allowed."
@@ -797,4 +895,22 @@ func toolCorrectionPromptPolicy(specs []toolSpec, reason string, p toolPolicy) s
 		msg += " Call exactly one tool on this turn."
 	}
 	return msg
+}
+
+// toolSchemaHint renders a compact reminder of the allowed parameter schemas
+// for the corrective retry prompt. Very large schemas are truncated so the
+// retry prompt stays bounded.
+func toolSchemaHint(specs []toolSpec) string {
+	if len(specs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, sp := range sortedToolSpecs(specs) {
+		schema := canonicalJSON(sp.Parameters)
+		if len(schema) > 600 {
+			schema = schema[:600] + "…"
+		}
+		fmt.Fprintf(&b, "%s: %s; ", sp.Name, schema)
+	}
+	return "Parameter schemas: " + strings.TrimSpace(b.String()) + "."
 }

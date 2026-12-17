@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -710,78 +709,20 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found", "no such account")
 		return
 	}
-	org := acc.DefaultOrg()
-	if org == "" {
-		fail(w, http.StatusBadRequest, "no_org", "account has no organization")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), deviceEnrollHTTPTimeout)
 	defer cancel()
 
-	jwt, err := p.d.Auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
+	info, err := p.enrollDevice(ctx, acc, r.URL.Query().Get("name"))
 	if err != nil {
-		fail(w, http.StatusBadGateway, "token_failed", err.Error())
-		return
-	}
-
-	// The device reports a hostname to Capy and it shows up in the account's
-	// device list. Prefer a random one: a shared server hostname would make
-	// every account look identical, and it identifies the host for no benefit.
-	host := devicetunnel.SanitizeName(r.URL.Query().Get("name"))
-	if r.URL.Query().Get("name") == "" && !p.d.Cfg.DeviceTunnel.RandomizeName {
-		if h, herr := os.Hostname(); herr == nil {
-			host = devicetunnel.SanitizeName(h)
-		}
-	}
-	code, err := p.d.Client.StartDeviceCode(ctx, jwt, host, "linux", "x86_64")
-	if err != nil {
-		fail(w, http.StatusBadGateway, "code_failed", err.Error())
-		return
-	}
-	if err := p.d.Client.ApproveDeviceCode(ctx, jwt, org, code.UserCode, host); err != nil {
-		fail(w, http.StatusBadGateway, "approve_failed", err.Error())
-		return
-	}
-
-	interval := time.Duration(code.PollIntervalSeconds) * time.Second
-	if interval < time.Second {
-		interval = 2 * time.Second
-	}
-	deadline := time.Now().Add(60 * time.Second)
-	var enrolled *upstream.DeviceEnrollment
-	for time.Now().Before(deadline) {
-		res, perr := p.d.Client.PollDeviceCode(ctx, jwt, code.DeviceCode)
-		if perr != nil {
-			fail(w, http.StatusBadGateway, "poll_failed", perr.Error())
+		var ee *enrollError
+		if errors.As(err, &ee) {
+			fail(w, ee.status, ee.code, ee.msg)
 			return
 		}
-		switch res.Status {
-		case "approved":
-			enrolled = res
-		case "denied", "expired":
-			fail(w, http.StatusBadGateway, "code_"+res.Status, "绑定码被拒绝或已过期，请重试")
-			return
-		}
-		if enrolled != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			fail(w, http.StatusGatewayTimeout, "poll_timeout", "等待设备批准超时")
-			return
-		case <-time.After(interval):
-		}
-	}
-	if enrolled == nil {
-		fail(w, http.StatusGatewayTimeout, "poll_timeout", "等待设备批准超时")
+		fail(w, http.StatusBadGateway, "enroll_failed", err.Error())
 		return
 	}
-
-	acc.DeviceID = enrolled.DeviceID
-	acc.DeviceName = enrolled.Name
-	acc.DeviceToken = enrolled.Token
-	acc.DeviceOnline = false
-	acc.DeviceCheckedAt = time.Now().UTC()
+	enrolled := info.Enrollment
 	if err := p.d.Store.Save(acc); err != nil {
 		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
 		return
@@ -803,8 +744,8 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		"device_id":      enrolled.DeviceID,
 		"device_name":    enrolled.Name,
 		"online":         false,
-		"user_code":      code.UserCode,
-		"verification":   code.VerificationURL,
+		"user_code":      info.UserCode,
+		"verification":   info.VerificationURL,
 		"device_token":   enrolled.Token != "",
 		"tunnel_started": tunnelStarted,
 		"note":           "设备已注册；若已开启 device_tunnel，网关会立刻建立隧道使其上线",

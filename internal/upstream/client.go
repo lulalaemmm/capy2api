@@ -602,10 +602,21 @@ func (c *Client) CreateJam(ctx context.Context, jwt, orgID, deviceID, text, mode
 	return c.CreateJamWithID(ctx, jwt, orgID, deviceID, text, model, title, "")
 }
 
+// MessageFile references a file already uploaded through the public API.
+// The desktop app's jam/message endpoints require the full attachment
+// descriptor (mediaType, sizeBytes), not just the public API's {fileId,name}.
+type MessageFile struct {
+	FileID    string `json:"fileId"`
+	Name      string `json:"name"`
+	MediaType string `json:"mediaType,omitempty"`
+	SizeBytes int64  `json:"sizeBytes,omitempty"`
+}
+
 // CreateJamWithID is CreateJam with a caller-supplied jam id. Capy accepts
 // client-generated ids, which lets the gateway pre-subscribe the realtime
-// scope before the create request reaches Capy.
-func (c *Client) CreateJamWithID(ctx context.Context, jwt, orgID, deviceID, text, model, title, jamID string) (*Jam, error) {
+// scope before the create request reaches Capy. Optional files attach to the
+// jam's first message.
+func (c *Client) CreateJamWithID(ctx context.Context, jwt, orgID, deviceID, text, model, title, jamID string, files ...MessageFile) (*Jam, error) {
 	modelSel := c.modelSelection(model)
 	if jamID == "" {
 		jamID = NewJamID()
@@ -616,6 +627,9 @@ func (c *Client) CreateJamWithID(ctx context.Context, jwt, orgID, deviceID, text
 		Message:   text,
 		Model:     modelSel,
 		ClientKey: newUUID(),
+	}
+	if len(files) > 0 {
+		payload.Files = files
 	}
 	if t := strings.TrimSpace(title); t != "" {
 		payload.Title = &t
@@ -662,7 +676,7 @@ const (
 //
 // A null model means "use the thread's current model"; an object overrides it
 // for this message only.
-func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model, delivery string) error {
+func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model, delivery string, files ...MessageFile) error {
 	if delivery == "" {
 		delivery = c.cfg.Upstream.DefaultDelivery
 	}
@@ -670,12 +684,16 @@ func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model
 	if model != "" {
 		modelVal = c.modelSelection(model)
 	}
+	var filesVal any // nil -> JSON null
+	if len(files) > 0 {
+		filesVal = files
+	}
 	payload := map[string]any{
 		"text":      text,
 		"mentions":  []any{},
 		"model":     modelVal,
 		"delivery":  delivery,
-		"files":     nil,
+		"files":     filesVal,
 		"clientKey": newUUID(),
 		"editOf":    nil,
 		"switchTo":  nil,
