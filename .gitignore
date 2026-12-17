@@ -1,0 +1,43 @@
+# ---- credentials and local state (never commit) -----------------------------
+# Imported Capy accounts hold the plaintext client JWT — a long-lived account
+# credential. One leaked file equals a stolen account.
+auths/
+data/
+config.json
+_test/
+dist/
+
+# ---- capture output ---------------------------------------------------------
+# Raw traffic captures contain thread ids and conversation text.
+capture/out/
+capture/.proxy-state.json
+capture/_capy.out
+capture/_capy.err
+capture/*.log
+capture/_raw.out
+capture/_raw.err
+capture/*.flows
+capture/fullcap/
+capture/__pycache__/
+
+# ---- project-specific secret patterns ---------------------------------------
+# Deployment-specific values (a host's password, one machine's client id) live
+# here as `name=regex`, never in the committed scanners themselves.
+scripts/.local-secrets
+
+# ---- build artifacts --------------------------------------------------------
+*.exe
+*.exe~
+capy2api
+capy2api-verify
+capy2api-import
+*-linux-amd64
+*-windows-amd64
+*.test
+
+# ---- runtime noise ----------------------------------------------------------
+__pycache__/
+*.pyc
+*.tmp
+.DS_Store
+Thumbs.db
